@@ -129,6 +129,17 @@ def make_ratio_columns(df, column1, column2):
     return col_name
 
 
+def _infer_deck_counts(scores, rounds):
+    """Minimum decks per game consistent with the observed deals."""
+    # A partially dealt deck still counts (e.g. 6 players with 17 cards each).
+    dealt = scores.groupby(['unique_hash', 'round'])['total_cards'].sum()
+    decks = (dealt.groupby(level='unique_hash').max() + 51) // 52
+
+    # Even a short round can reveal multiple decks through repeated cards.
+    copies = rounds.groupby(['unique_hash', 'round', 'card_suit', 'card_rank']).size()
+    return decks.clip(lower=copies.groupby(level='unique_hash').max())
+
+
 class PredictBid:
     def __init__(self, db_name='oh_hell.db') -> None:
         con = create_engine(f'sqlite:///{db_name}')
@@ -152,14 +163,8 @@ class PredictBid:
                 'total_bid_minus_total_cards',
             ]
         ]
-        double_deck_map = (
-            score_data_training.reset_index().groupby(['unique_hash'])['total_cards'].max()
-        )
-        player_count = (
-            score_data_training.reset_index().groupby(['unique_hash'])['player'].nunique()
-        )
-
-        deck_map = (double_deck_map * player_count) // 52
+        player_count = self.df_scores.groupby('unique_hash')['player'].nunique()
+        deck_map = _infer_deck_counts(self.df_scores, self.df_rounds)
 
         trump_data = pd.get_dummies(
             self.df_rounds.query('is_trump == True')['card_rank'], prefix='trump'
@@ -171,7 +176,6 @@ class PredictBid:
         score_data_training['made_bid'] = (score_data_training['taken_minus_bid'] == 0).astype(
             int
         )
-        df_training = pd.get_dummies(self.df_rounds, columns=['card_rank'])
 
         training_dfs = [
             pd.get_dummies(
@@ -187,14 +191,17 @@ class PredictBid:
         df_training = self.df_rounds.join(df_training)
         df_training = df_training.join(trump_data).fillna(0)
         df_training = df_training.join(singleton_data).fillna(0)
-        print(df_training.columns)
-        cols = (
-            ['is_trump']
-            + [col for col in df_training.columns if col.startswith('card_rank_')]
-            + list(trump_data.columns)
-            + list(singleton_data.columns)
+        # get_dummies only emits observed ranks. Keep the model input stable
+        # even when no player has a singleton or a particular trump rank.
+        card_cols = ['is_trump'] + [
+            col for col in COLS_TRAIN if col.startswith(('card_rank_', 'trump_', 'singles_'))
+        ]
+        observed = df_training.columns.intersection(card_cols)
+        df_training_cards = (
+            df_training.groupby(['unique_hash', 'player', 'round'])[observed]
+            .sum()
+            .reindex(columns=card_cols, fill_value=0)
         )
-        df_training_cards = df_training.groupby(['unique_hash', 'player', 'round'])[cols].sum()
         self.final_training = df_training_cards.join(score_data_training).reset_index()
         self.final_training['n_decks'] = self.final_training['unique_hash'].map(deck_map)
         dealer_map = self.df_rounds.query('hand == 1').set_index([
